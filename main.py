@@ -91,6 +91,10 @@ def _is_force_flag(arg: str) -> bool:
     return arg.strip().lower() in {"force", "--force", "-f", "1", "true", "强制"}
 
 
+_HTML_RENDER_MAX_ATTEMPTS = 3
+_HTML_RENDER_RETRY_DELAYS: tuple[float, ...] = (3.0, 5.0)
+
+
 class NewswirePlugin(Star):
     """RSS新闻专线：多源 RSS 增量抓取、双模型筛选撰稿与杂志长图定时推送插件。"""
 
@@ -214,7 +218,7 @@ class NewswirePlugin(Star):
         *,
         force: bool = False,
     ) -> str | None:
-        """Render a briefing via AstrBot's html_render with local file caching and safe fallback."""
+        """Render a briefing via AstrBot's html_render with local file caching and retries."""
         if cfg.render_mode != "image":
             return None
 
@@ -257,43 +261,80 @@ class NewswirePlugin(Star):
                 font_size=cfg.font_size,
                 inline_font_css=font_css,
             )
-            rendered = await self.html_render(
-                BRIEFING_HTML_TEMPLATE,
-                tmpl_data,
-                return_url=False,
-                options=HTML_RENDER_OPTIONS,
-            )
-            if not rendered:
-                logger.warning("[newswire] html_render 返回空路径，自动降级为纯文本。")
-                return None
-
-            final_path = str(rendered)
-            if not final_path.startswith(("http://", "https://")):
-                src = Path(final_path)
-                if not src.is_file():
-                    logger.warning("[newswire] 渲染文件不存在 (%s)，自动降级为纯文本。", final_path)
-                    return None
-                if not is_valid_image_file(src):
-                    snippet = src.read_text(encoding="utf-8", errors="replace")[:200].strip()
-                    logger.warning(
-                        "[newswire] html_render 返回了无效图片文件 (%s): %s，自动降级为纯文本。",
-                        final_path,
-                        snippet or "<binary>",
-                    )
-                    return None
-                self._renders_dir.mkdir(parents=True, exist_ok=True)
-                ext = src.suffix or ".jpg"
-                cached = self._renders_dir / f"{expected_stem}{ext}"
-                if src.resolve() != cached.resolve():
-                    shutil.copyfile(src, cached)
-                final_path = str(cached)
-
-            await self._storage.update_rendered_path(record.id, final_path)
-            record.rendered_path = final_path
-            return final_path
         except Exception as exc:
-            logger.warning("[newswire] html_render 渲染失败，自动降级为纯文本: %s", exc)
+            logger.warning("[newswire] 准备长图渲染上下文失败: %s", exc)
             return None
+
+        last_reason = "未知错误"
+        for attempt in range(1, _HTML_RENDER_MAX_ATTEMPTS + 1):
+            try:
+                rendered = await self.html_render(
+                    BRIEFING_HTML_TEMPLATE,
+                    tmpl_data,
+                    return_url=False,
+                    options=HTML_RENDER_OPTIONS,
+                )
+                if not rendered:
+                    last_reason = "html_render 返回空路径"
+                else:
+                    final_path = str(rendered)
+                    if not final_path.startswith(("http://", "https://")):
+                        src = Path(final_path)
+                        if not src.is_file():
+                            last_reason = f"渲染文件不存在 ({final_path})"
+                        elif not is_valid_image_file(src):
+                            snippet = src.read_text(encoding="utf-8", errors="replace")[
+                                :200
+                            ].strip()
+                            last_reason = (
+                                f"无效图片文件 ({final_path}): {snippet or '<binary>'}"
+                            )
+                        else:
+                            self._renders_dir.mkdir(parents=True, exist_ok=True)
+                            ext = src.suffix or ".jpg"
+                            cached = self._renders_dir / f"{expected_stem}{ext}"
+                            if src.resolve() != cached.resolve():
+                                shutil.copyfile(src, cached)
+                            final_path = str(cached)
+                            await self._storage.update_rendered_path(record.id, final_path)
+                            record.rendered_path = final_path
+                            if attempt > 1:
+                                logger.info(
+                                    "[newswire] html_render 第 %d/%d 次重试成功。",
+                                    attempt,
+                                    _HTML_RENDER_MAX_ATTEMPTS,
+                                )
+                            return final_path
+                    else:
+                        await self._storage.update_rendered_path(record.id, final_path)
+                        record.rendered_path = final_path
+                        return final_path
+            except Exception as exc:
+                last_reason = f"{type(exc).__name__}: {exc}"
+
+            if attempt < _HTML_RENDER_MAX_ATTEMPTS:
+                delay = (
+                    _HTML_RENDER_RETRY_DELAYS[attempt - 1]
+                    if attempt - 1 < len(_HTML_RENDER_RETRY_DELAYS)
+                    else _HTML_RENDER_RETRY_DELAYS[-1]
+                )
+                logger.warning(
+                    "[newswire] html_render 第 %d/%d 次失败 (%s)，%.1fs 后重试…",
+                    attempt,
+                    _HTML_RENDER_MAX_ATTEMPTS,
+                    last_reason,
+                    delay,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            else:
+                logger.error(
+                    "[newswire] html_render 连续 %d 次渲染失败 (%s)，本次不降级为纯文本。",
+                    _HTML_RENDER_MAX_ATTEMPTS,
+                    last_reason,
+                )
+
+        return None
 
     async def _send_briefing_to_umo(
         self,
@@ -366,6 +407,12 @@ class NewswirePlugin(Star):
                 )
                 rendered_text = format_briefing_text(record, briefing_title=cfg.briefing_title)
                 image_path = await self._render_briefing_image(record, cfg, force=False)
+                if cfg.render_mode == "image" and not image_path:
+                    logger.error(
+                        "[newswire] 每日简报 #%d 图片渲染在多次重试后仍失败，已取消本次群发（不降级纯文本防刷屏）。",
+                        record.id,
+                    )
+                    return
 
                 async def _sender(umo: str, text_payload: str) -> bool:
                     return await self._send_briefing_to_umo(umo, image_path, text_payload)
@@ -423,6 +470,12 @@ class NewswirePlugin(Star):
                     f"今日（{today_str}）简报尚未生成，以下为最近一期（{record.edition_date}）："
                 )
             yield event.image_result(image_path)
+            return
+
+        if cfg.render_mode == "image":
+            yield event.plain_result(
+                "⚠️ 简报图片渲染在多次重试后仍失败，为避免纯文本刷屏已取消发送，请稍后重试 /nw today。"
+            )
             return
 
         text = format_briefing_text(record, briefing_title=cfg.briefing_title)
@@ -495,6 +548,12 @@ class NewswirePlugin(Star):
                 if image_path:
                     yield event.image_result(image_path)
                     return
+                if cfg.render_mode == "image":
+                    yield event.plain_result(
+                        f"⚠️ 简报 #{record.id}（{record.edition_date}）内容已生成并归档，"
+                        "但图片渲染在多次重试后仍失败。为避免纯文本刷屏已取消发送，请稍后发送 /nw today 补出长图（不消耗大模型）。"
+                    )
+                    return
                 yield event.plain_result(format_briefing_text(record, briefing_title=cfg.briefing_title))
             except Exception as exc:
                 logger.exception("[newswire] /nw run 执行失败: %s", exc)
@@ -538,6 +597,12 @@ class NewswirePlugin(Star):
                 )
                 rendered_text = format_briefing_text(record, briefing_title=cfg.briefing_title)
                 image_path = await self._render_briefing_image(record, cfg, force=force)
+                if cfg.render_mode == "image" and not image_path:
+                    yield event.plain_result(
+                        f"⚠️ 简报 #{record.id}（{record.edition_date}）已生成并归档，"
+                        "但图片渲染在多次重试后仍失败，已中止群发（不降级纯文本防刷屏）。请稍后发送 /nw push 补推长图。"
+                    )
+                    return
 
                 async def _sender(umo: str, text_payload: str) -> bool:
                     return await self._send_briefing_to_umo(umo, image_path, text_payload)
@@ -549,11 +614,7 @@ class NewswirePlugin(Star):
                     rendered_text,
                     force=force,
                 )
-                fmt_label = (
-                    "杂志长图"
-                    if image_path
-                    else ("纯文本（图片渲染降级）" if cfg.render_mode == "image" else "纯文本")
-                )
+                fmt_label = "杂志长图" if image_path else "纯文本"
                 parts = [
                     format_delivery_summary(summary, mode_label=f"测试推送[{fmt_label}]")
                 ]
@@ -584,6 +645,12 @@ class NewswirePlugin(Star):
         force = _is_force_flag(mode)
         rendered_text = format_briefing_text(record, briefing_title=cfg.briefing_title)
         image_path = await self._render_briefing_image(record, cfg, force=force)
+        if cfg.render_mode == "image" and not image_path:
+            yield event.plain_result(
+                f"⚠️ 简报 #{record.id}（{record.edition_date}）图片渲染在多次重试后仍失败，"
+                "已取消推送（不降级纯文本防刷屏）。请稍后重试 /nw push。"
+            )
+            return
 
         async def _sender(umo: str, text_payload: str) -> bool:
             return await self._send_briefing_to_umo(umo, image_path, text_payload)
@@ -595,11 +662,7 @@ class NewswirePlugin(Star):
             rendered_text,
             force=force,
         )
-        fmt_label = (
-            "杂志长图"
-            if image_path
-            else ("纯文本（图片渲染降级）" if cfg.render_mode == "image" else "纯文本")
-        )
+        fmt_label = "杂志长图" if image_path else "纯文本"
         yield event.plain_result(format_delivery_summary(summary, mode_label=f"推送[{fmt_label}]"))
 
     @filter.permission_type(filter.PermissionType.ADMIN)

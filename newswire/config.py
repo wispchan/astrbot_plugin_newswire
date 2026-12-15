@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, field_validator
 
+from .sanitizer import DEFAULT_SENSITIVE_WORD_RULES, PromptSanitizer
 from .sources import (
     ALL_SOURCE_KEYS,
     DEFAULT_RSS_SOURCE_ENTRIES,
@@ -53,6 +54,9 @@ class NewswireConfig(BaseModel):
     briefing_title: str = DEFAULT_BRIEFING_TITLE
     triage_provider_ids: list[str] = Field(default_factory=list)
     editor_provider_ids: list[str] = Field(default_factory=list)
+    prompt_sensitive_words: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_SENSITIVE_WORD_RULES)
+    )
     target_sessions: list[str] = Field(default_factory=list)
     render_mode: str = "image"
     font_size: str = "large"
@@ -79,6 +83,15 @@ class NewswireConfig(BaseModel):
         if isinstance(v, str):
             text = v.strip()
             return [text] if text else []
+        return _dedup_strings(v)
+
+    @field_validator("prompt_sensitive_words", mode="before")
+    @classmethod
+    def _clean_prompt_sensitive_words(cls, v: Any) -> list[str]:
+        if v is None:
+            return list(DEFAULT_SENSITIVE_WORD_RULES)
+        if isinstance(v, str):
+            return _dedup_strings([line.strip() for line in v.splitlines() if line.strip()])
         return _dedup_strings(v)
 
     @field_validator("proxy_url", mode="before")
@@ -301,3 +314,7 @@ class NewswireConfig(BaseModel):
             triage_chain[0] if triage_chain else None,
             editor_chain[0] if editor_chain else None,
         )
+
+    def build_prompt_sanitizer(self) -> PromptSanitizer:
+        """Compile configured prompt sensitive-word replacement rules."""
+        return PromptSanitizer.from_entries(self.prompt_sensitive_words)

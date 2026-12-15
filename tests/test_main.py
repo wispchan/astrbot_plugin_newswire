@@ -94,6 +94,7 @@ def _install_fake_astrbot(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> No
             self.context = context
             self.html_render_calls: list[dict[str, Any]] = []
             self.html_render_mode: str = "file"
+            self.html_render_script: list[str] = []
 
         async def html_render(
             self,
@@ -105,13 +106,14 @@ def _install_fake_astrbot(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> No
             self.html_render_calls.append(
                 {"tmpl": tmpl, "data": data, "return_url": return_url, "options": options}
             )
-            if self.html_render_mode == "error":
+            mode = self.html_render_script.pop(0) if self.html_render_script else self.html_render_mode
+            if mode == "error":
                 raise RuntimeError("remote t2i unavailable")
             out = data_dir / "temp_render.jpg"
             out.parent.mkdir(parents=True, exist_ok=True)
-            if self.html_render_mode == "corrupt_json":
+            if mode == "corrupt_json":
                 out.write_text(
-                    '{"code":1,"message":"render deadline exceeded","data":{}}',
+                    '{"code":1,"message":"render queue wait exceeded","data":{}}',
                     encoding="utf-8",
                 )
                 return str(out)
@@ -187,6 +189,7 @@ async def test_plugin_lifecycle_image_render_fallback_and_commands(
         return "@font-face { font-family: 'Noto Sans SC'; font-weight: 400; }"
 
     monkeypatch.setattr(plugin_mod, "inline_noto_font_css", _fake_font_css)
+    monkeypatch.setattr(plugin_mod, "_HTML_RENDER_RETRY_DELAYS", (0.0, 0.0))
 
     ctx = _FakeContext()
     cfg = _FakeConfig(
@@ -300,20 +303,40 @@ async def test_plugin_lifecycle_image_render_fallback_and_commands(
         assert plugin.html_render_calls[-1]["data"]["briefing_title"] == "DIY 晨报"
         assert plugin.html_render_calls[-1]["data"]["fs"]["headline_body"] == "19.5px"
 
-        # 3c. When html_render fails on force re-render, automatically degrades to plain text
+        # 3c. Transient corrupt_json recovers automatically on retry without fallback
+        calls_before_retry = len(plugin.html_render_calls)
+        plugin.html_render_script = ["corrupt_json", "file"]
+        out_run_recovered = await _collect(plugin.cmd_run(ev_webchat, "force"))
+        assert out_run_recovered[0][0] == "image"
+        assert len(plugin.html_render_calls) == calls_before_retry + 2
+
+        # 3c2. Persistent html_render error retries 3 times and aborts WITHOUT plain-text fallback
+        calls_before_err = len(plugin.html_render_calls)
+        sent_before_err = len(ctx.sent)
         plugin.html_render_mode = "error"
-        out_run_fallback = await _collect(plugin.cmd_run(ev_webchat, "force"))
-        assert isinstance(out_run_fallback[0], str)
-        assert "DIY 晨报" in out_run_fallback[0]
-        assert "测试显卡发布" in out_run_fallback[0]
+        out_run_fail = await _collect(plugin.cmd_run(ev_webchat, "force"))
+        assert isinstance(out_run_fail[0], str)
+        assert "图片渲染在多次重试后仍失败" in out_run_fail[0]
+        assert "测试显卡发布" not in out_run_fail[0]
+        assert len(plugin.html_render_calls) == calls_before_err + 3
 
-        # 3c2. When html_render writes a JSON error payload into a .jpg file, reject & degrade cleanly
+        # 3c3. Persistent corrupt_json on /nw test_push & scheduled push cancels broadcast (no text spam)
         plugin.html_render_mode = "corrupt_json"
-        out_run_corrupt = await _collect(plugin.cmd_run(ev_webchat, "force"))
-        assert isinstance(out_run_corrupt[0], str)
-        assert "测试显卡发布" in out_run_corrupt[0]
+        out_tp_fail = await _collect(plugin.cmd_test_push(ev_webchat, "force"))
+        assert "已中止群发" in out_tp_fail[0]
+        assert len(ctx.sent) == sent_before_err
 
-        # 3d. render_mode="text" skips html_render completely
+        # Clear cached rendered_path so /nw today & daily push actually attempt rendering
+        await plugin._storage.update_rendered_path(sample_record.id, None)
+        sample_record.rendered_path = None
+        out_today_fail = await _collect(plugin.cmd_today(ev_webchat))
+        assert "已取消发送" in out_today_fail[0]
+        assert "测试显卡发布" not in out_today_fail[0]
+
+        await plugin._scheduled_daily_push_job()
+        assert len(ctx.sent) == sent_before_err
+
+        # 3d. Explicit render_mode="text" skips html_render and sends plain text normally
         cfg["render_mode"] = "text"
         before_calls = len(plugin.html_render_calls)
         out_run_text = await _collect(plugin.cmd_run(ev_webchat))

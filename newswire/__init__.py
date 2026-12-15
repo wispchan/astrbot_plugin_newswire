@@ -15,6 +15,12 @@ from .models import (
     TriageCluster,
     TriageResult,
 )
+from .sanitizer import (
+    DEFAULT_SENSITIVE_WORD_RULES,
+    PromptSanitizer,
+    SanitizeReport,
+    SensitiveWordRule,
+)
 from .sources import ALL_SOURCE_KEYS, SOURCES, SourceSpec
 
 __all__ = [
@@ -23,12 +29,16 @@ __all__ = [
     "BriefingDocument",
     "BriefingRecord",
     "BriefingSource",
+    "DEFAULT_SENSITIVE_WORD_RULES",
     "DeliverySummary",
     "FusedCluster",
     "HeadlineItem",
     "NewswireConfig",
+    "PromptSanitizer",
     "RawArticle",
     "SOURCES",
+    "SanitizeReport",
+    "SensitiveWordRule",
     "SourcePollResult",
     "SourceSpec",
     "StoredArticle",

@@ -26,6 +26,7 @@ from .models import (
     TriageResult,
 )
 from .prompts import build_editor_prompts, build_triage_prompts, extract_json_object
+from .sanitizer import PromptSanitizer
 from .sources import SourceSpec, get_source, get_source_name
 from .storage import NewswireStorage
 
@@ -325,21 +326,37 @@ class NewswirePipeline:
         prompt: str,
         schema_cls: type[_ModelT],
         stage_label: str,
+        sanitizer: PromptSanitizer | None = None,
     ) -> tuple[_ModelT, str | None]:
         candidates_to_try: list[str | None] = list(provider_ids) or [None]
         failures: list[tuple[str, Exception]] = []
 
+        effective_system_prompt = system_prompt
+        base_prompt = prompt
+        if sanitizer is not None and sanitizer.enabled:
+            effective_system_prompt, base_prompt, report = sanitizer.sanitize_prompts(
+                system_prompt,
+                prompt,
+            )
+            if report.total_replacements > 0:
+                logger.info(
+                    "[newswire] %s 已对请求文本执行敏感词脱敏（共替换 %d 处，命中 %d 条规则）",
+                    stage_label,
+                    report.total_replacements,
+                    len(report.matched_rules),
+                )
+
         for idx, provider_id in enumerate(candidates_to_try):
             provider_label = provider_id or "default"
             last_validation_error = ""
-            current_prompt = prompt
+            current_prompt = base_prompt
             stage_exc: Exception | None = None
 
             for attempt in range(2):
                 try:
                     raw_output = await llm.generate(
                         provider_id=provider_id,
-                        system_prompt=system_prompt,
+                        system_prompt=effective_system_prompt,
                         prompt=current_prompt,
                     )
                 except Exception as exc:
@@ -358,9 +375,12 @@ class NewswirePipeline:
                         attempt + 1,
                         last_validation_error[:300],
                     )
+                    retry_error_snippet = last_validation_error[:600]
+                    if sanitizer is not None and sanitizer.enabled:
+                        retry_error_snippet, _ = sanitizer.sanitize_text(retry_error_snippet)
                     current_prompt = (
-                        f"{prompt}\n\n"
-                        f"【重要修正】你上一次的输出未能通过 JSON 校验，错误如下：\n{last_validation_error[:600]}\n"
+                        f"{base_prompt}\n\n"
+                        f"【重要修正】你上一次的输出未能通过 JSON 校验，错误如下：\n{retry_error_snippet}\n"
                         "请严格仅输出符合 Schema 的纯 JSON 对象，不要包含 Markdown 解释文字。"
                     )
 
@@ -448,6 +468,7 @@ class NewswirePipeline:
 
         triage_providers, editor_providers = config.resolve_provider_chains(fallback_provider_id)
         target_candidates = config.candidate_target_count
+        sanitizer = config.build_prompt_sanitizer()
         recent_briefings = await self.storage.list_recent_briefings(
             since_ts=exclude_briefed_since_ts,
             exclude_edition_date=edition_date,
@@ -468,6 +489,7 @@ class NewswirePipeline:
             prompt=triage_user,
             schema_cls=TriageResult,
             stage_label="初筛模型 (Pass A)",
+            sanitizer=sanitizer,
         )
 
         articles_by_id = {a.id: a for a in candidates}
@@ -501,6 +523,7 @@ class NewswirePipeline:
             prompt=editor_user,
             schema_cls=BriefingDocument,
             stage_label="主编模型 (Pass B)",
+            sanitizer=sanitizer,
         )
 
         hydrated_doc, selected_article_ids = hydrate_briefing_document(
