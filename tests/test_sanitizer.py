@@ -230,7 +230,8 @@ async def test_pipeline_sanitizes_pass_a_pass_b_history_and_preserves_urls(
             cfg,
             _CheckingLLM(),
             force=True,
-            poll_first=False
+            poll_first=False,
+            now_ts=now_ts,
         )
         assert notice is None
         assert record is not None
